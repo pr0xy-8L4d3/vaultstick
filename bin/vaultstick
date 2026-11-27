@@ -1,0 +1,588 @@
+#!/usr/bin/env bash
+# vaultstick — password-protected USB vault manager for Linux
+#
+# Copyright (c) 2026 Vaultstick contributors
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+APP="vaultstick"
+VERSION="0.1.0"
+LABEL="${VAULTSTICK_LABEL:-vault}"
+RETRY_SECONDS=30
+
+usage() {
+    cat <<EOF
+$APP $VERSION — password-protected USB vault manager for Linux
+
+Usage:
+  $APP setup <device> [options]   Create an encrypted vault (ERASES the device; needs sudo)
+  $APP unlock [device]            Unlock and mount the vault
+  $APP lock [device]              Unmount and lock the vault
+  $APP status [device]            Show whether the vault is locked or mounted
+  $APP launcher [device]          Install the "Lock vault" launcher in the unlocked vault
+  $APP help                       Show this help
+  $APP version                    Show the version
+
+Options for setup:
+  --label NAME        LUKS/ext4 label (default: $LABEL, max 16 chars)
+  --owner USER        Owner of the vault files (default: the sudo user)
+  --skip-wipe         Skip the zero-overwrite step (only if it already completed)
+  --no-launcher       Do not install the "Lock vault" launcher inside the vault
+
+Environment:
+  VAULTSTICK_LABEL    Label used to find the vault (default: vault)
+
+Examples:
+  sudo $APP setup /dev/sdb1
+  $APP unlock
+  $APP lock
+  $APP status
+EOF
+}
+
+log()  { printf '%s\n' "$*"; }
+err()  { printf '%s: %s\n' "$APP" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Absolute path of this CLI (used by the in-vault launcher).
+self_path() {
+    local p
+    p="$(readlink -f "$0" 2>/dev/null || true)"
+    if [ -z "$p" ] || [ ! -f "$p" ]; then
+        p="$(type -P "$APP" 2>/dev/null || true)"
+    fi
+    printf '%s\n' "$p"
+}
+
+notify() {
+    have notify-send || return 0
+    notify-send "${1:-$APP}" "${2:-}" >/dev/null 2>&1 || true
+}
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || die "run '$APP $1' with sudo"
+}
+
+require_user() {
+    [ "$(id -u)" -ne 0 ] || die "run '$APP $1' as your desktop user, not as root"
+}
+
+require_udisks() {
+    have udisksctl || die "udisksctl not found; install udisks2"
+}
+
+# ---------------------------------------------------------------- devices ---
+
+find_by_label() {
+    local want="$1"
+    lsblk -rpno NAME,FSTYPE,LABEL 2>/dev/null |
+        awk -v l="$want" '$2 == "crypto_LUKS" && $3 == l { print $1 }' || true
+}
+
+resolve_device() {
+    local dev="${1:-}" found count
+    if [ -n "$dev" ]; then
+        dev="$(readlink -f "$dev" 2>/dev/null || true)"
+        [ -n "$dev" ] && [ -b "$dev" ] || die "not a block device: ${1:-}"
+        printf '%s\n' "$dev"
+        return 0
+    fi
+    found="$(find_by_label "$LABEL")"
+    count="$(printf '%s\n' "$found" | sed '/^[[:space:]]*$/d' | wc -l)"
+    if [ "$count" -eq 0 ]; then
+        die "no LUKS volume labeled '$LABEL' found (plug it in, or set VAULTSTICK_LABEL)"
+    fi
+    if [ "$count" -gt 1 ]; then
+        err "several volumes labeled '$LABEL' found:"
+        printf '%s\n' "$found" | sed 's/^/  /' >&2
+        die "pass the device explicitly"
+    fi
+    printf '%s\n' "$found"
+}
+
+mapper_name_of() {
+    lsblk -rno NAME,TYPE "$1" 2>/dev/null | awk '$2 == "crypt" { print $1; exit }' || true
+}
+
+mapper_path_of() {
+    local name
+    name="$(mapper_name_of "$1")"
+    if [ -n "$name" ]; then
+        printf '/dev/mapper/%s\n' "$name"
+    fi
+    return 0
+}
+
+mountpoints_of() {
+    lsblk -rno MOUNTPOINTS "$1" 2>/dev/null | sed '/^[[:space:]]*$/d' || true
+}
+
+luks_uuid_of() {
+    lsblk -rno UUID "$1" 2>/dev/null | head -n1 || true
+}
+
+# ------------------------------------------------------- keyring handling ---
+
+# Ask gvfs' secret-service to forget the LUKS passphrase for this vault.
+# Without this, gvfs silently re-unlocks the stick on the next plug-in.
+clear_cached_passphrase() {
+    local uuid="$1"
+    [ -n "$uuid" ] || return 0
+    have python3 || return 0
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/$(id -u)/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+    fi
+    python3 - "$uuid" <<'PY' >/dev/null 2>&1 || true
+import sys
+try:
+    import gi
+    gi.require_version('Secret', '1')
+    from gi.repository import Secret
+except Exception:
+    sys.exit(0)
+uuid = sys.argv[1]
+try:
+    service = Secret.Service.get_sync(Secret.ServiceFlags.LOAD_COLLECTIONS, None)
+    for col in service.get_collections():
+        try:
+            col.load_items_sync(None)
+        except Exception:
+            continue
+        for item in col.get_items():
+            attrs = item.get_attributes() or {}
+            if (attrs.get('xdg:schema') == 'org.gnome.GVfs.Luks.Password'
+                    and attrs.get('gvfs-luks-uuid') == uuid):
+                item.delete_sync(None)
+except Exception:
+    pass
+PY
+}
+
+# ---------------------------------------------------------------- status ----
+
+cmd_status() {
+    local dev uuid mapper mp actual_label
+    dev="$(resolve_device "${1:-}")"
+    uuid="$(luks_uuid_of "$dev")"
+    mapper="$(mapper_path_of "$dev")"
+    actual_label="$(lsblk -rno LABEL "$dev" 2>/dev/null | head -n1 || true)"
+
+    printf 'Device:  %s\n' "$dev"
+    printf 'Label:   %s\n' "${actual_label:-$LABEL}"
+    [ -n "$uuid" ] && printf 'UUID:    %s\n' "$uuid"
+
+    if [ -z "$mapper" ]; then
+        printf 'State:   locked\n'
+        return 0
+    fi
+
+    printf 'Mapping: %s\n' "$mapper"
+    mp="$(mountpoints_of "$mapper" | head -n1)"
+    if [ -n "$mp" ]; then
+        printf 'State:   unlocked, mounted at %s\n' "$mp"
+    else
+        printf 'State:   unlocked (not mounted)\n'
+    fi
+}
+
+# ---------------------------------------------------------------- unlock ----
+
+cmd_unlock() {
+    require_user unlock
+    require_udisks
+    local dev mapper mp
+    dev="$(resolve_device "${1:-}")"
+    mapper="$(mapper_path_of "$dev")"
+
+    if [ -n "$mapper" ]; then
+        log "The vault is already unlocked."
+    else
+        udisksctl unlock -b "$dev"
+        mapper="$(mapper_path_of "$dev")"
+        [ -n "$mapper" ] || die "unlock succeeded but no mapping was found"
+    fi
+
+    mp="$(mountpoints_of "$mapper" | head -n1)"
+    if [ -z "$mp" ]; then
+        udisksctl mount -b "$mapper"
+        mp="$(mountpoints_of "$mapper" | head -n1)"
+    fi
+
+    if [ -n "$mp" ]; then
+        log "Vault mounted at: $mp"
+    else
+        log "Vault unlocked (not mounted)."
+    fi
+}
+
+# ------------------------------------------------------------------ lock ----
+
+cmd_lock() {
+    require_user lock
+    require_udisks
+
+    # A process whose cwd is inside the vault keeps it busy. Thunar launches
+    # the in-vault launcher with that cwd, so leave it before unmounting.
+    local orig_cwd
+    orig_cwd="$(pwd 2>/dev/null || echo '?')"
+    cd /
+
+    local state_dir="${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/$APP"
+    if mkdir -p "$state_dir" 2>/dev/null && [ -w "$state_dir" ]; then
+        exec > >(tee -a "$state_dir/lock.log") 2>&1
+        echo "=== $(date -Is) $APP lock (original cwd: $orig_cwd) ==="
+    fi
+
+    local dev uuid mapper mp ok i
+    dev="$(resolve_device "${1:-}")"
+    uuid="$(luks_uuid_of "$dev")"
+    mapper="$(mapper_path_of "$dev")"
+
+    if [ -z "$mapper" ]; then
+        log "The vault is already locked."
+        clear_cached_passphrase "$uuid"
+        notify "Vault already locked" "You can safely unplug the USB stick."
+        return 0
+    fi
+
+    mp="$(mountpoints_of "$mapper" | head -n1)"
+    if [ -n "$mp" ]; then
+        log "Unmounting: $mp"
+        if ! udisksctl unmount -b "$mapper"; then
+            log "Unmount refused; retrying for ${RETRY_SECONDS} seconds..."
+            notify "Close the vault window" \
+                "The vault is still in use. Close the vault window and any open files; retrying for ${RETRY_SECONDS} seconds."
+            ok=0
+            for ((i = 1; i <= RETRY_SECONDS; i++)); do
+                sleep 1
+                if udisksctl unmount -b "$mapper" >/dev/null 2>&1; then
+                    ok=1
+                    break
+                fi
+            done
+            if [ "$ok" -ne 1 ]; then
+                notify "Vault NOT locked" \
+                    "Could not unmount. Close all vault windows and open files, then try again."
+                die "could not unmount $mapper"
+            fi
+        fi
+    else
+        log "The filesystem is not mounted; locking anyway."
+    fi
+
+    log "Locking: $dev"
+    udisksctl lock -b "$dev" || true
+
+    if [ -n "$(mapper_name_of "$dev")" ]; then
+        notify "Vault NOT locked" "The vault is still unlocked."
+        die "the vault is still unlocked"
+    fi
+
+    clear_cached_passphrase "$uuid"
+    sync
+    log "Vault locked. You can safely unplug the USB stick."
+    notify "Vault locked" "You can safely unplug the USB stick."
+}
+
+# -------------------------------------------------------------- launcher ----
+
+desktop_escape() {
+    printf '%s' "$1" | sed 's/%/%%/g; s/[\\"`$]/\\&/g'
+}
+
+mark_trusted() {
+    local file="$1" owner="$2" as_root="$3" uid home
+    have gio || return 0
+    uid="$(id -u "$owner" 2>/dev/null || true)"
+    home="$(getent passwd "$owner" 2>/dev/null | cut -d: -f6)"
+    [ -n "$uid" ] && [ -n "$home" ] || return 0
+    if [ "$as_root" -eq 1 ]; then
+        have sudo || return 0
+        sudo -u "$owner" env HOME="$home" \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            gio set "$file" metadata::trusted true >/dev/null 2>&1 || true
+    else
+        gio set "$file" metadata::trusted true >/dev/null 2>&1 || true
+    fi
+}
+
+# install_launcher_into MOUNTPOINT CLI_PATH OWNER GROUP AS_ROOT TARGET
+install_launcher_into() {
+    local mount="$1" cli="$2" owner="$3" group="$4" as_root="$5" target="$6"
+    local cli_q target_q desktop readme
+
+    cli_q="$(desktop_escape "$cli")"
+    target_q="$(desktop_escape "$target")"
+    desktop="$mount/LOCK-VAULT.desktop"
+    readme="$mount/README-VAULTSTICK.txt"
+
+    cat > "$desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Lock vault
+Comment=Unmount and lock this vault so the USB stick can be removed safely
+Exec="$cli_q" lock "$target_q"
+Icon=drive-removable-media-usb
+Terminal=false
+Categories=Utility;Security;
+EOF
+
+    cat > "$readme" <<EOF
+VAULTSTICK — LOCK BEFORE UNPLUGGING
+===================================
+
+Before removing this USB stick, double-click "Lock vault" in this folder.
+If your file manager warns that the launcher is untrusted, choose
+"Launch Anyway". Wait for the notification "Vault locked" — then the
+stick can be unplugged safely.
+
+If double-clicking does not work, open a terminal and run:
+
+    "$cli" lock "$target"
+
+Never unplug the stick while the vault is unlocked or files are open.
+The data is stored in a LUKS2-encrypted ext4 filesystem. If you lose the
+passphrase, the data cannot be recovered.
+EOF
+
+    chmod 755 "$desktop"
+    chmod 644 "$readme"
+    if [ "$as_root" -eq 1 ]; then
+        chown "$owner:$group" "$desktop" "$readme"
+    fi
+    mark_trusted "$desktop" "$owner" "$as_root"
+    sync
+}
+
+cmd_launcher() {
+    require_udisks
+    local dev uuid mapper mp cli owner group target
+    dev="$(resolve_device "${1:-}")"
+    uuid="$(luks_uuid_of "$dev")"
+    mapper="$(mapper_path_of "$dev")"
+
+    [ -n "$mapper" ] || die "the vault is locked. Run '$APP unlock' first."
+
+    mp="$(mountpoints_of "$mapper" | head -n1)"
+    if [ -z "$mp" ]; then
+        udisksctl mount -b "$mapper" >/dev/null
+        mp="$(mountpoints_of "$mapper" | head -n1)"
+    fi
+    [ -n "$mp" ] || die "could not find the vault mountpoint"
+
+    cli="$(self_path)"
+    [ -n "$cli" ] || die "could not determine the path of this script"
+    if [ -n "$uuid" ]; then
+        target="/dev/disk/by-uuid/$uuid"
+    else
+        target="$dev"
+    fi
+
+    if [ "$(id -u)" -eq 0 ]; then
+        owner="${SUDO_USER:-}"
+        [ -n "$owner" ] && [ "$owner" != root ] ||
+            die "run as your normal user, or use sudo from your user account"
+        group="$(id -gn "$owner")"
+        chown "$owner:$group" "$mp"
+        chmod 700 "$mp"
+        install_launcher_into "$mp" "$cli" "$owner" "$group" 1 "$target"
+    else
+        owner="$(id -un)"
+        group="$(id -gn)"
+        [ -w "$mp" ] || die "the vault root is not writable by you. Run 'sudo $APP launcher' once."
+        install_launcher_into "$mp" "$cli" "$owner" "$group" 0 "$target"
+    fi
+
+    log "Installed 'Lock vault' in: $mp"
+    log "The first double-click may show an untrusted-launcher warning; choose Launch Anyway."
+}
+
+# ----------------------------------------------------------------- setup ----
+
+SETUP_MNT=""
+SETUP_MAPPER=""
+
+cleanup_setup() {
+    if [ -n "$SETUP_MNT" ] && mountpoint -q "$SETUP_MNT" 2>/dev/null; then
+        umount "$SETUP_MNT" 2>/dev/null || true
+    fi
+    if [ -n "$SETUP_MAPPER" ]; then
+        cryptsetup close "$SETUP_MAPPER" 2>/dev/null || true
+    fi
+    if [ -n "$SETUP_MNT" ]; then
+        rmdir "$SETUP_MNT" 2>/dev/null || true
+    fi
+}
+
+cmd_setup() {
+    local label="$LABEL" owner="" skip_wipe=0 launcher=1 dev=""
+    local parent parent_name tran rm
+    local owner_uid owner_gid answer
+    local wipe_size chunk chunks tail hex uuid target cli
+    local tmp_mapper
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)  usage; exit 0 ;;
+            --label)    [ $# -ge 2 ] || die "--label needs a value"; label="$2"; shift 2 ;;
+            --owner)    [ $# -ge 2 ] || die "--owner needs a value"; owner="$2"; shift 2 ;;
+            --skip-wipe) skip_wipe=1; shift ;;
+            --no-launcher) launcher=0; shift ;;
+            -*) die "unknown option: $1" ;;
+            *)
+                [ -z "$dev" ] || die "only one device may be given"
+                dev="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [ -n "$dev" ] || die "usage: sudo $APP setup <device> [options]"
+    require_root setup
+    dev="$(readlink -f "$dev" 2>/dev/null || true)"
+    [ -n "$dev" ] && [ -b "$dev" ] || die "not a block device"
+    [ "${#label}" -ge 1 ] && [ "${#label}" -le 16 ] ||
+        die "label must be 1-16 characters"
+    case "$label" in
+        *[!A-Za-z0-9._-]*) die "label may only contain letters, digits, '.', '_', '-'" ;;
+    esac
+
+    local tool
+    for tool in cryptsetup mkfs.ext4 lsblk dd blockdev mount umount mountpoint readlink od; do
+        have "$tool" || die "missing required command: $tool"
+    done
+
+    parent_name="$(lsblk -no PKNAME "$dev" | head -n1 | tr -d '[:space:]')"
+    [ -n "$parent_name" ] || die "$dev is not a partition (pass e.g. /dev/sdb1)"
+    parent="/dev/$parent_name"
+    [ -b "$parent" ] || die "parent disk not found: $parent"
+    tran="$(lsblk -dno TRAN "$parent" | tr -d '[:space:]')"
+    rm="$(lsblk -dno RM "$parent" | tr -d '[:space:]')"
+    if [ "$tran" != usb ] || [ "$rm" != 1 ]; then
+        die "$parent is not a removable USB disk (TRAN=$tran RM=$rm)"
+    fi
+
+    if [ -z "$owner" ]; then
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+            owner="$SUDO_USER"
+        else
+            owner="$(id -un)"
+        fi
+    fi
+    id -u "$owner" >/dev/null 2>&1 || die "unknown user: $owner"
+    owner_uid="$(id -u "$owner")"
+    owner_gid="$(id -g "$owner")"
+
+    printf '%s setup — target device:\n\n' "$APP"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS "$parent"
+    printf '\nLabel: %s\nOwner: %s (uid %s)\n\n' "$label" "$owner" "$owner_uid"
+    printf '  ###############################################################\n'
+    printf '  #  WARNING: EVERYTHING on %s will be PERMANENTLY ERASED.  #\n' "$dev"
+    printf '  #  There is no undo and no backup is made.                    #\n'
+    printf '  ###############################################################\n\n'
+    printf 'Type ERASE and press Enter to continue: '
+    read -r answer
+    [ "$answer" = ERASE ] || die "aborted — nothing was changed"
+
+    if findmnt -n -S "$dev" >/dev/null 2>&1; then
+        umount "$dev" || die "cannot unmount $dev; close open files and retry"
+    fi
+    if [ -n "$(mapper_name_of "$dev")" ]; then
+        die "$dev is already unlocked; lock it first"
+    fi
+
+    if [ "$skip_wipe" -eq 1 ]; then
+        hex="$(dd if="$dev" bs=4096 count=1 status=none | od -An -v -tx1 | tr -d ' \n')"
+        if [ "${#hex}" -ne 8192 ] || [[ "$hex" =~ [^0] ]]; then
+            die "--skip-wipe given, but $dev is not zeroed at its start; refusing"
+        fi
+    else
+        log ""
+        log "Step 1/4: overwriting the partition with zeros."
+        log "This removes all old data and can take 10-60 minutes."
+        wipe_size="$(blockdev --getsize64 "$dev")"
+        chunk=$((4 * 1024 * 1024))
+        chunks=$((wipe_size / chunk))
+        tail=$((wipe_size % chunk))
+        dd if=/dev/zero of="$dev" bs="$chunk" count="$chunks" status=progress conv=fsync
+        if [ "$tail" -gt 0 ]; then
+            dd if=/dev/zero of="$dev" bs="$tail" count=1 \
+                oflag=seek_bytes seek=$((chunks * chunk)) status=none conv=fsync
+        fi
+        sync
+    fi
+
+    log ""
+    log "Step 2/4: creating the LUKS2 encrypted container."
+    log "Choose a strong passphrase — there is NO recovery if you forget it."
+    cryptsetup luksFormat --type luks2 --label "$label" "$dev"
+    have udevadm && udevadm settle || true
+
+    uuid="$(cryptsetup luksUUID "$dev")"
+    if [ -n "$uuid" ]; then
+        target="/dev/disk/by-uuid/$uuid"
+    else
+        target="$dev"
+    fi
+    cli="$(self_path)"
+    [ -n "$cli" ] || die "could not determine the path of this script"
+
+    log ""
+    log "Step 3/4: creating the ext4 filesystem inside the vault."
+    tmp_mapper="$APP-$$"
+    cryptsetup open "$dev" "$tmp_mapper"
+    SETUP_MAPPER="$tmp_mapper"
+    trap cleanup_setup EXIT
+
+    mkfs.ext4 -q -L "$label" -m 0 "/dev/mapper/$tmp_mapper"
+
+    SETUP_MNT="$(mktemp -d "${TMPDIR:-/tmp}/$APP-setup.XXXXXX")"
+    mount "/dev/mapper/$tmp_mapper" "$SETUP_MNT"
+    chown "$owner:$owner_gid" "$SETUP_MNT"
+    chmod 700 "$SETUP_MNT"
+    if [ "$launcher" -eq 1 ]; then
+        install_launcher_into "$SETUP_MNT" "$cli" "$owner" "$owner_gid" 1 "$target"
+    fi
+    sync
+    umount "$SETUP_MNT"
+    rmdir "$SETUP_MNT"
+    SETUP_MNT=""
+    cryptsetup close "$tmp_mapper"
+    SETUP_MAPPER=""
+    trap - EXIT
+
+    log ""
+    log "Step 4/4: done."
+    cryptsetup luksDump "$dev" | sed -n '1,8p'
+    log ""
+    log "SUCCESS: the vault is ready."
+    log "Unplug the stick, plug it back in, then enter your passphrase."
+    log "Before unplugging: double-click 'Lock vault' in the vault, or run:"
+    log "    $APP lock"
+    log ""
+    log "The launcher points to: $cli"
+}
+
+# ------------------------------------------------------------------ main ----
+
+main() {
+    [ $# -gt 0 ] || { usage; exit 1; }
+    local cmd="$1"
+    shift
+    case "$cmd" in
+        setup)    cmd_setup "$@" ;;
+        unlock)   [ $# -le 1 ] || die "unlock takes at most one device"; cmd_unlock "${1:-}" ;;
+        lock)     [ $# -le 1 ] || die "lock takes at most one device"; cmd_lock "${1:-}" ;;
+        status)   [ $# -le 1 ] || die "status takes at most one device"; cmd_status "${1:-}" ;;
+        launcher) [ $# -le 1 ] || die "launcher takes at most one device"; cmd_launcher "${1:-}" ;;
+        help|-h|--help) usage ;;
+        version|--version) printf '%s %s\n' "$APP" "$VERSION" ;;
+        *) usage >&2; die "unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

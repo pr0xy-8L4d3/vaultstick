@@ -1,0 +1,9 @@
+# Logs and local test artifacts
+*.log
+*.img
+*.iso
+
+# Editor/OS noise
+.DS_Store
+*~
+*.swp
